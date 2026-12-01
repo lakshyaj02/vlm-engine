@@ -364,3 +364,33 @@ def test_decode_batch_build_and_apply_output() -> None:
     assert all(state.generated_token_ids.shape == (1, 2) for state in states)
     assert all(layer[0].shape[0] == 1 for state in states for layer in state.past_key_values)
     assert all(layer[1].shape[0] == 1 for state in states for layer in state.past_key_values)
+
+def test_scheduler_max_batch_size(monkeypatch) -> None:
+    torch.manual_seed(0)
+    reference = LlavaReferenceModel(make_tiny_llava(), processor=None)
+    input_ids = torch.tensor([[1, 31, 31, 31, 31, 4, 5]])
+    pixel_values = torch.randn(1, 3, 8, 8)
+    states = [make_sequence_state(input_ids, max_new_tokens=2) for _ in range(10)]
+    scheduler = Scheduler(model=reference, max_batch_size=4)
+
+    observed_batch_sizes: list[int] = []
+    original_decode_one = reference.decode_one
+
+    def spy_decode_one(next_token_id, attention_mask, past_key_values):
+        observed_batch_sizes.append(next_token_id.size(0))
+        return original_decode_one(
+            next_token_id=next_token_id,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+        )
+
+    monkeypatch.setattr(reference, "decode_one", spy_decode_one)
+
+    for state in states:
+        scheduler.add_request(state=state, pixel_values=pixel_values)
+
+    while scheduler.has_work():
+        scheduler.step()
+
+    assert all(state.is_finished() for state in states)
+    assert observed_batch_sizes == [4, 4, 2]

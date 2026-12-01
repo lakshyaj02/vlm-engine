@@ -24,6 +24,10 @@ class Scheduler:
     completed: deque[SequenceState] = field(default_factory=deque)
     max_batch_size: int = 8
 
+    def __post_init__(self) -> None:
+        if self.max_batch_size <= 0:
+            raise ValueError("max_batch_size must be positive")
+
     def add_request(
         self,
         state: SequenceState,
@@ -35,15 +39,16 @@ class Scheduler:
             self.waiting.append(PendingRequest(state=state, pixel_values=pixel_values))
 
     def step(self) -> None:
-        new_state = None
+        new_states: list[SequenceState] = []
         if len(self.waiting):
-            pending_request = self.waiting.popleft()
-            state = pending_request.state
-            self.model.prefill_request(state=state, pixel_values=pending_request.pixel_values)
-            if state.is_finished():
-                self.completed.append(state)
-            else:
-                new_state = state
+            for _ in range(min(len(self.waiting), self.max_batch_size)):
+                pending_request = self.waiting.popleft()
+                state = pending_request.state
+                self.model.prefill_request(state=state, pixel_values=pending_request.pixel_values)
+                if state.is_finished():
+                    self.completed.append(state)
+                else:
+                    new_states.append(state)
 
         # Group running request by same attention mask size
         groups: dict[int, list[SequenceState]] = {}
@@ -52,22 +57,21 @@ class Scheduler:
             groups.setdefault(seq_len, []).append(state)
 
         for states in groups.values():
-            batch = DecodeBatch.build_decode_batch(states)
-            output = self.model.decode_one(
-                            next_token_id=batch.input_ids,
-                            attention_mask=batch.attention_mask,
-                            past_key_values=batch.past_key_values
-                        )
-            batch.apply_decode_output(output)
-
+            for i in range(0, len(states), self.max_batch_size):
+                batch_states = states[i:i + self.max_batch_size]
+                batch = DecodeBatch.build_decode_batch(batch_states)
+                output = self.model.decode_one(
+                                next_token_id=batch.input_ids,
+                                attention_mask=batch.attention_mask,
+                                past_key_values=batch.past_key_values
+                            )
+                batch.apply_decode_output(output)
+        self.running.extend(new_states)
 
         for state in list(self.running):
             if state.is_finished():
                 self.running.remove(state)
                 self.completed.append(state)
-
-        if new_state is not None:
-            self.running.append(new_state)
 
     def has_work(self) -> bool:
         return bool(self.waiting or self.running)
