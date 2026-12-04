@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from PIL import Image
@@ -118,11 +118,13 @@ class LlavaReferenceModel:
         next_token_id: torch.Tensor,
         attention_mask: torch.Tensor,
         past_key_values: Any,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> Any:
         decoder_output = self.language_model(
             input_ids=next_token_id,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
+            position_ids=position_ids,
             use_cache=True,
             return_dict=True,
         )
@@ -173,6 +175,7 @@ class LlavaReferenceModel:
                     next_token_id=token.unsqueeze(-1),
                     attention_mask=attention_mask,
                     past_key_values=past_key_values,
+                    position_ids=None,
                 )
                 next_token = torch.argmax(next_output.logits[:, -1, :], dim=-1)
                 decode_token = torch.where(

@@ -376,12 +376,13 @@ def test_scheduler_max_batch_size(monkeypatch) -> None:
     observed_batch_sizes: list[int] = []
     original_decode_one = reference.decode_one
 
-    def spy_decode_one(next_token_id, attention_mask, past_key_values):
+    def spy_decode_one(next_token_id, attention_mask, past_key_values, position_ids=None):
         observed_batch_sizes.append(next_token_id.size(0))
         return original_decode_one(
             next_token_id=next_token_id,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
+            position_ids=position_ids,
         )
 
     monkeypatch.setattr(reference, "decode_one", spy_decode_one)
@@ -394,3 +395,61 @@ def test_scheduler_max_batch_size(monkeypatch) -> None:
 
     assert all(state.is_finished() for state in states)
     assert observed_batch_sizes == [4, 4, 2]
+
+
+def test_scheduler_mixed_length_batch_matches_hf(monkeypatch) -> None:
+    torch.manual_seed(0)
+    reference = LlavaReferenceModel(make_tiny_llava(), processor=None)
+    short_ids = torch.tensor([[1, 31, 31, 31, 31, 4]])
+    long_ids = torch.tensor([[1, 31, 31, 31, 31, 4, 5, 6, 7]])
+    pixels_short = torch.randn(1, 3, 8, 8)
+    pixels_long = torch.randn(1, 3, 8, 8)
+
+    expected_short = reference.model.generate(
+        input_ids=short_ids,
+        pixel_values=pixels_short,
+        attention_mask=torch.ones_like(short_ids),
+        max_new_tokens=3,
+        do_sample=False,
+    )
+    expected_long = reference.model.generate(
+        input_ids=long_ids,
+        pixel_values=pixels_long,
+        attention_mask=torch.ones_like(long_ids),
+        max_new_tokens=3,
+        do_sample=False,
+    )
+
+    state_short = make_sequence_state(short_ids, max_new_tokens=3)
+    state_long = make_sequence_state(long_ids, max_new_tokens=3)
+    scheduler = Scheduler(model=reference, max_batch_size=4)
+
+    observed_batch_sizes: list[int] = []
+    original_decode_one = reference.decode_one
+
+    def spy_decode_one(next_token_id, attention_mask, past_key_values, position_ids=None):
+        observed_batch_sizes.append(next_token_id.size(0))
+        return original_decode_one(
+            next_token_id=next_token_id,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+        )
+
+    monkeypatch.setattr(reference, "decode_one", spy_decode_one)
+
+    scheduler.add_request(state=state_short, pixel_values=pixels_short)
+    scheduler.add_request(state=state_long, pixel_values=pixels_long)
+
+    while scheduler.has_work():
+        scheduler.step()
+
+    assert observed_batch_sizes == [2, 2]
+    torch.testing.assert_close(
+        state_short.generated_token_ids,
+        expected_short[:, short_ids.size(1):],
+    )
+    torch.testing.assert_close(
+        state_long.generated_token_ids,
+        expected_long[:, long_ids.size(1):],
+    )

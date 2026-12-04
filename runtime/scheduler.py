@@ -9,6 +9,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from runtime.model import LlavaReferenceModel
 from runtime.request import SequenceState
+import torch.nn.functional as F
 
 @dataclass
 class PendingRequest:
@@ -50,28 +51,24 @@ class Scheduler:
                 else:
                     new_states.append(state)
 
-        # Group running request by same attention mask size
-        groups: dict[int, list[SequenceState]] = {}
-        for state in self.running:
-            seq_len = state.attention_mask.size(1)
-            groups.setdefault(seq_len, []).append(state)
-
-        for states in groups.values():
-            for i in range(0, len(states), self.max_batch_size):
-                batch_states = states[i:i + self.max_batch_size]
-                batch = DecodeBatch.build_decode_batch(batch_states)
-                output = self.model.decode_one(
-                                next_token_id=batch.input_ids,
-                                attention_mask=batch.attention_mask,
-                                past_key_values=batch.past_key_values
-                            )
-                batch.apply_decode_output(output)
-        self.running.extend(new_states)
+        running_states = list(self.running)
+        for i in range(0, len(running_states), self.max_batch_size):
+            batch_states = running_states[i : i + self.max_batch_size]
+            batch = DecodeBatch.build_decode_batch(batch_states)
+            output = self.model.decode_one(
+                next_token_id=batch.input_ids,
+                attention_mask=batch.attention_mask,
+                past_key_values=batch.past_key_values,
+                position_ids=batch.position_ids,
+            )
+            batch.apply_decode_output(output)
 
         for state in list(self.running):
             if state.is_finished():
                 self.running.remove(state)
                 self.completed.append(state)
+
+        self.running.extend(new_states)
 
     def has_work(self) -> bool:
         return bool(self.waiting or self.running)
@@ -82,6 +79,8 @@ class DecodeBatch:
     input_ids: torch.Tensor       # [batch, 1]
     attention_mask: torch.Tensor  # [batch, sequence_length]
     past_key_values: Any
+    position_ids: torch.Tensor    # [batch, 1]
+    pad_lens: list[int]
 
     @classmethod
     def build_decode_batch(cls, states: list[SequenceState]) -> DecodeBatch:
@@ -92,19 +91,43 @@ class DecodeBatch:
             if not state.can_generate_more():
                 raise ValueError(f"State {state} cannot generate")
 
-        # Check length
         seq_lengths = [state.attention_mask.size(1) for state in states]
-        if len(set(seq_lengths)) != 1:
-            raise ValueError("All states must have the same sequence length")
+        max_seq_len = max(seq_lengths)
+        pad_lens = [max_seq_len - seq_len for seq_len in seq_lengths]
 
-        input_ids = torch.cat([state.next_input_token().unsqueeze(-1) for state in states], dim=0)
-        attention_mask = torch.cat([state.attention_mask for state in states], dim=0)
+        input_ids = torch.cat(
+            [state.next_input_token().unsqueeze(-1) for state in states],
+            dim=0,
+        )
+        attention_mask = torch.cat(
+            [
+                F.pad(state.attention_mask, (pad_len, 0), value=0)
+                if pad_len > 0
+                else state.attention_mask
+                for state, pad_len in zip(states, pad_lens)
+            ],
+            dim=0,
+        )
+        position_ids = torch.tensor(
+            [[seq_len - 1] for seq_len in seq_lengths],
+            device=input_ids.device,
+            dtype=torch.long,
+        )
 
         cache_type = type(states[0].past_key_values)
         past_key_values = cache_type.from_legacy_cache(tuple(
             tuple(
                 torch.cat(
-                    [state.past_key_values[layer][cache_index] for state in states],
+                    [
+                        F.pad(
+                            state.past_key_values[layer][cache_index],
+                            (0, 0, pad_len, 0),
+                            value=0,
+                        )
+                        if pad_len > 0
+                        else state.past_key_values[layer][cache_index]
+                        for state, pad_len in zip(states, pad_lens)
+                    ],
                     dim=0,
                 )
                 for cache_index in range(len(states[0].past_key_values[layer]))
@@ -117,6 +140,8 @@ class DecodeBatch:
             input_ids=input_ids,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
+            position_ids=position_ids,
+            pad_lens=pad_lens,
         )
 
     def apply_decode_output(
@@ -126,10 +151,10 @@ class DecodeBatch:
         next_tokens = output.logits[:, -1, :]  # [batch, vocab_size]
         next_tokens = next_tokens.argmax(dim=-1)  # [batch]
         cache_type = type(output.past_key_values)
-        for index, state in enumerate(self.states):
+        for index, (state, pad_len) in enumerate(zip(self.states, self.pad_lens)):
             state.past_key_values = cache_type.from_legacy_cache(tuple(
                 tuple(
-                    cache_tensor[index : index + 1]
+                    cache_tensor[index : index + 1, :, pad_len:, :]
                     for cache_tensor in output.past_key_values[layer]
                 )
                 for layer in range(len(output.past_key_values))
